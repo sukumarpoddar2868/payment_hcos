@@ -1,5 +1,20 @@
 import { NextRequest, NextResponse } from "next/server";
-import { prisma } from "@/lib/db";
+import { randomUUID } from "crypto";
+import {
+  createDemoPaymentLink,
+  type DemoPayment,
+} from "@/lib/demo-payment";
+
+export const runtime = "nodejs";
+
+const allowedCategories = [
+  "CONSULTATION",
+  "TREATMENT",
+  "PACKAGE",
+  "CLASS",
+  "ADVANCE",
+  "OUTSTANDING_DUES",
+];
 
 export async function POST(request: NextRequest) {
   try {
@@ -15,141 +30,95 @@ export async function POST(request: NextRequest) {
       onlineAmount,
     } = body;
 
-    // Basic validation
+    if (!patientName || !phone || !category || !method) {
+      return NextResponse.json(
+        { success: false, message: "Please fill in all required fields." },
+        { status: 400 }
+      );
+    }
+
+    if (!allowedCategories.includes(category)) {
+      return NextResponse.json(
+        { success: false, message: "Invalid payment category." },
+        { status: 400 }
+      );
+    }
+
+    if (!["CASH", "ONLINE", "MIXED"].includes(method)) {
+      return NextResponse.json(
+        { success: false, message: "Invalid payment method." },
+        { status: 400 }
+      );
+    }
+
+    const total = Number(totalAmount);
+    const cash = Number(cashAmount);
+    const online = Number(onlineAmount);
+
     if (
-      !patientName?.trim() ||
-      !phone?.trim() ||
-      !Number.isFinite(totalAmount) ||
-      totalAmount <= 0 ||
-      !Number.isFinite(cashAmount) ||
-      !Number.isFinite(onlineAmount) ||
-      cashAmount < 0 ||
-      onlineAmount < 0 ||
-      Math.abs(totalAmount - cashAmount - onlineAmount) > 0.001
+      !Number.isFinite(total) ||
+      !Number.isFinite(cash) ||
+      !Number.isFinite(online) ||
+      total <= 0 ||
+      cash < 0 ||
+      online < 0 ||
+      Math.abs(total - cash - online) > 0.01
     ) {
       return NextResponse.json(
-        { error: "Invalid payment details." },
+        { success: false, message: "Invalid payment amounts." },
         { status: 400 }
       );
     }
 
     if (
-      !["CASH", "ONLINE", "MIXED"].includes(method) ||
-      ![
-        "CONSULTATION",
-        "TREATMENT",
-        "PACKAGE",
-        "CLASS",
-        "ADVANCE",
-        "OUTSTANDING_DUES",
-      ].includes(category)
+      (method === "CASH" && (cash !== total || online !== 0)) ||
+      (method === "ONLINE" && (cash !== 0 || online !== total)) ||
+      (method === "MIXED" && (cash <= 0 || online <= 0))
     ) {
       return NextResponse.json(
-        { error: "Invalid payment method or category." },
+        { success: false, message: "Payment amounts do not match the selected method." },
         { status: 400 }
       );
     }
 
-    if (
-      (method === "CASH" && (cashAmount !== totalAmount || onlineAmount !== 0)) ||
-      (method === "ONLINE" && (cashAmount !== 0 || onlineAmount !== totalAmount)) ||
-      (method === "MIXED" && (cashAmount <= 0 || onlineAmount <= 0))
-    ) {
-      return NextResponse.json(
-        { error: "Payment breakdown does not match the selected method." },
-        { status: 400 }
-      );
-    }
+    const reference = `DEMO-${randomUUID()}`;
 
-    // Demo clinic for local development.
-    // Production will use the authenticated clinic's ID.
-    const clinic =
-      (await prisma.clinic.findFirst()) ??
-      (await prisma.clinic.create({
-        data: {
-          name: "HCOS Demo Clinic",
-        },
-      }));
+    let paymentLink: string | null = null;
 
-    // Find or create patient within this clinic.
-    const patient = await prisma.patient.upsert({
-      where: {
-        clinicId_phone: {
-          clinicId: clinic.id,
-          phone: phone.trim(),
-        },
-      },
-      update: {
-        name: patientName.trim(),
-      },
-      create: {
-        clinicId: clinic.id,
-        name: patientName.trim(),
-        phone: phone.trim(),
-      },
-    });
-
-    const payment = await prisma.payment.create({
-      data: {
-        clinicId: clinic.id,
-        patientId: patient.id,
+    if (online > 0) {
+      const payment: DemoPayment = {
+        reference,
         category,
         method,
-        totalAmount,
-        cashAmount,
-        onlineAmount,
-        status:
-          onlineAmount === 0
-            ? "PAID"
-            : cashAmount > 0
-              ? "PARTIALLY_PAID"
-              : "PENDING",
+        totalAmount: total,
+        cashAmount: cash,
+        onlineAmount: online,
+        createdAt: new Date().toISOString(),
+        expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000,
+      };
 
-        ...(onlineAmount > 0
-          ? {
-              transactions: {
-                create: {
-                  amount: onlineAmount,
-                  gateway: "PHONEPE",
-                  status: "PENDING",
-                },
-              },
-            }
-          : {}),
-      },
-    });
+      const token = createDemoPaymentLink(payment);
+      const appUrl = process.env.APP_URL || request.nextUrl.origin;
 
-    // HCOS checkout URL. PhonePe PG integration comes next.
-    const baseUrl =
-      process.env.APP_URL || "http://localhost:3000";
-
-    const paymentLink =
-      onlineAmount > 0
-        ? `${baseUrl}/checkout/${payment.reference}`
-        : null;
-
-    if (paymentLink) {
-      await prisma.payment.update({
-        where: { id: payment.id },
-        data: { paymentLink },
-      });
+      paymentLink = `${appUrl}/checkout/${token}`;
     }
 
     return NextResponse.json({
       success: true,
-      paymentId: payment.id,
-      reference: payment.reference,
+      message: "Demo payment created successfully.",
+      reference,
       paymentLink,
-      totalAmount,
-      cashAmount,
-      onlineAmount,
-      status: payment.status,
+      totalAmount: total,
+      cashAmount: cash,
+      onlineAmount: online,
+      status: online === 0 ? "PAID" : cash > 0 ? "PARTIALLY_PAID" : "PENDING",
+      demoMode: true,
     });
   } catch (error) {
-    console.error("Payment creation error:", error);
+    console.error("Demo payment creation error:", error);
 
     return NextResponse.json(
-      { error: "Unable to create payment." },
+      { success: false, message: "Unable to create demo payment." },
       { status: 500 }
     );
   }
